@@ -20,7 +20,6 @@ import os
 from datetime import datetime
 from typing import Optional
 
-
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _iso(date_str: str) -> str:
@@ -48,6 +47,15 @@ def _float(val: str) -> Optional[float]:
         return float(val.strip()) if val and val.strip() else None
     except ValueError:
         return None
+
+
+def _coalesce_float(*vals: str) -> Optional[float]:
+    """Return the first parsable numeric value (preserves valid 0.0 values)."""
+    for v in vals:
+        parsed = _float(v)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _seconds_to_hours(val: str) -> Optional[float]:
@@ -101,25 +109,25 @@ def _parse_readiness_row(row: dict) -> Optional[dict]:
         return None
 
     # Readiness score — Oura uses 0-100
-    score = (
-        _float(norm.get("readiness_score", "")) or
-        _float(norm.get("score", "")) or
-        _float(norm.get("readiness", ""))
+    score = _coalesce_float(
+        norm.get("readiness_score", ""),
+        norm.get("score", ""),
+        norm.get("readiness", ""),
     )
-    rhr = (
-        _float(norm.get("resting_heart_rate", "")) or
-        _float(norm.get("rhr", "")) or
-        _float(norm.get("heart_rate", ""))
+    rhr = _coalesce_float(
+        norm.get("resting_heart_rate", ""),
+        norm.get("rhr", ""),
+        norm.get("heart_rate", ""),
     )
-    hrv = (
-        _float(norm.get("hrv_balance", "")) or
-        _float(norm.get("hrv", "")) or
-        _float(norm.get("average_hrv", ""))
+    hrv = _coalesce_float(
+        norm.get("hrv_balance", ""),
+        norm.get("hrv", ""),
+        norm.get("average_hrv", ""),
     )
-    temp = (
-        _float(norm.get("temperature_deviation", "")) or
-        _float(norm.get("temperature", "")) or
-        _float(norm.get("skin_temp_deviation", ""))
+    temp = _coalesce_float(
+        norm.get("temperature_deviation", ""),
+        norm.get("temperature", ""),
+        norm.get("skin_temp_deviation", ""),
     )
 
     return {
@@ -244,7 +252,7 @@ def _parse_csv_file(filepath: str) -> tuple[str, dict]:
 
     with open(filepath, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
-        headers = reader.fieldnames or []
+        headers = list(reader.fieldnames or [])
         csv_type = _detect_csv_type(headers)
 
         if csv_type == "unknown":
