@@ -10,24 +10,42 @@ Usage:
 ZERO network imports. Stdlib only.
 """
 
-import os
-import time
-import hashlib
 import argparse
+import csv
+import hashlib
+import os
 import subprocess
-from pathlib import Path
+import time
 from datetime import datetime
+from pathlib import Path
+from typing import Optional
 
-from .db.ingest import ingest_apple_health, ingest_whoop, ingest_fitbit, ingest_oura
-from .parsers import apple_health, whoop as whoop_parser, fitbit as fitbit_parser, oura as oura_parser
-
+from .db.ingest import ingest_apple_health, ingest_fitbit, ingest_oura, ingest_whoop
+from .db.schema import DEFAULT_DB_PATH
+from .parsers import apple_health
+from .parsers import fitbit as fitbit_parser
+from .parsers import oura as oura_parser
+from .parsers import whoop as whoop_parser
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
+def _db_path() -> Path:
+    return Path(os.environ.get("LEO_DB_PATH", DEFAULT_DB_PATH))
+
+
 WATCH_FOLDER = Path(os.environ.get("LEO_WATCH_FOLDER", str(Path.home() / "Downloads")))
-PROCESSED_LOG = Path.home() / ".leo-health" / "processed.txt"
+_INITIAL_PROCESSED_LOG = _db_path().parent / "processed.txt"
+PROCESSED_LOG = _INITIAL_PROCESSED_LOG
 CHECK_INTERVAL = 10  # seconds between scans
 SILENT = True  # set to False to enable macOS notifications
+
+_STAT_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _processed_log() -> Path:
+    if PROCESSED_LOG != _INITIAL_PROCESSED_LOG:
+        return PROCESSED_LOG
+    return _db_path().parent / "processed.txt"
 
 
 # ── Notification ──────────────────────────────────────────────────────────────
@@ -58,19 +76,31 @@ def _file_hash(filepath: str) -> str:
 
 def _load_processed() -> set:
     """Load set of already-processed file hashes."""
-    if not PROCESSED_LOG.exists():
+    log_path = _processed_log()
+    if not log_path.exists():
         return set()
-    return set(PROCESSED_LOG.read_text().splitlines())
+    return set(log_path.read_text().splitlines())
 
 
 def _mark_processed(file_hash: str):
     """Record a file hash so we never process it twice."""
-    os.makedirs(PROCESSED_LOG.parent, exist_ok=True)
-    with open(PROCESSED_LOG, "a") as f:
+    log_path = _processed_log()
+    os.makedirs(log_path.parent, exist_ok=True)
+    with open(log_path, "a") as f:
         f.write(file_hash + "\n")
 
 
 # ── File detection ────────────────────────────────────────────────────────────
+
+def _read_csv_headers(filepath: Path) -> Optional[list[str]]:
+    try:
+        if not filepath.is_file():
+            return None
+        with open(filepath, newline="", encoding="utf-8-sig") as f:
+            return next(csv.reader(f), None)
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return None
+
 
 def _is_apple_health_export(filepath: Path) -> bool:
     """Check if a file looks like an Apple Health export.zip"""
@@ -78,6 +108,8 @@ def _is_apple_health_export(filepath: Path) -> bool:
         return False
     # Check filename patterns Apple Health uses
     name = filepath.name.lower()
+    if "fitbit" in name:
+        return False
     return (
         "export" in name or
         "apple_health" in name or
@@ -90,12 +122,16 @@ def _is_whoop_export(filepath: Path) -> bool:
     if filepath.suffix.lower() != ".csv":
         return False
     name = filepath.name.lower()
-    return (
-        "whoop" in name or
-        "recovery" in name or
-        "strain" in name or
-        "sleep" in name
-    )
+    if "oura" in name or "readiness" in name:
+        return False
+    if "whoop" in name or "recovery" in name or "strain" in name:
+        return True
+    if "sleep" in name:
+        headers = _read_csv_headers(filepath)
+        if headers is not None:
+            return whoop_parser._detect_csv_type(headers) != "unknown"
+        return True
+    return False
 
 
 def _is_fitbit_export(filepath: Path) -> bool:
@@ -111,11 +147,16 @@ def _is_oura_export(filepath: Path) -> bool:
     if filepath.suffix.lower() != ".csv":
         return False
     name = filepath.name.lower()
-    return (
-        "oura" in name or
-        "readiness" in name or
-        ("sleep" in name and "whoop" not in name)   # avoid double-matching Whoop sleep CSV
-    )
+    if "whoop" in name or "strain" in name:
+        return False
+    if "oura" in name or "readiness" in name:
+        return True
+    if "sleep" in name:
+        headers = _read_csv_headers(filepath)
+        if headers is not None:
+            return oura_parser._detect_csv_type(headers) != "unknown"
+        return True
+    return False
 
 
 def _is_file_ready(filepath: Path) -> bool:
@@ -140,7 +181,7 @@ def _process_apple_health(filepath: Path) -> dict:
     _notify("Leo Health", f"Parsing {filepath.name}...")
 
     data = apple_health.parse(str(filepath))
-    counts = ingest_apple_health(data)
+    counts = ingest_apple_health(data, db_path=str(_db_path()))
     total = sum(counts.values())
 
     summary = (
@@ -160,7 +201,7 @@ def _process_whoop(filepath: Path) -> dict:
     _notify("Leo Health", f"Parsing {filepath.name}...")
 
     data = whoop_parser.parse(str(filepath))
-    counts = ingest_whoop(data)
+    counts = ingest_whoop(data, db_path=str(_db_path()))
     total = sum(counts.values())
 
     print(f"  ✓ {total:,} Whoop records ingested")
@@ -174,7 +215,7 @@ def _process_oura(filepath: Path) -> dict:
     _notify("Leo Health", f"Parsing {filepath.name}...")
 
     data = oura_parser.parse(str(filepath))
-    counts = ingest_oura(data)
+    counts = ingest_oura(data, db_path=str(_db_path()))
     total = sum(counts.values())
 
     summary = (
@@ -193,7 +234,7 @@ def _process_fitbit(filepath: Path) -> dict:
     _notify("Leo Health", f"Parsing {filepath.name}...")
 
     data = fitbit_parser.parse(str(filepath))
-    counts = ingest_fitbit(data)
+    counts = ingest_fitbit(data, db_path=str(_db_path()))
     total = sum(counts.values())
 
     summary = (
@@ -209,26 +250,52 @@ def _process_fitbit(filepath: Path) -> dict:
 
 # ── Scanner ───────────────────────────────────────────────────────────────────
 
-def scan_once(watch_folder: Path, processed: set) -> set:
+def scan_once(
+    watch_folder: Path,
+    processed: set,
+    stat_cache: Optional[dict[str, tuple[int, int, str]]] = None,
+) -> set:
     """
     Scan the watch folder once and process any new health exports.
     Returns updated set of processed hashes.
     """
+    cache = _STAT_CACHE if stat_cache is None else stat_cache
+
     try:
         entries = list(watch_folder.iterdir())
     except PermissionError:
         return processed
 
+    current_keys = {str(e) for e in entries}
+    prefix = str(watch_folder) + os.sep
+    for k in [k for k in cache if k.startswith(prefix) and k not in current_keys]:
+        del cache[k]
+
     for entry in entries:
         if not entry.is_file():
             continue
 
-        is_apple = _is_apple_health_export(entry)
-        is_whoop = _is_whoop_export(entry)
         is_fitbit = _is_fitbit_export(entry)
+        is_apple = _is_apple_health_export(entry)
         is_oura = _is_oura_export(entry)
+        is_whoop = _is_whoop_export(entry)
 
         if not (is_apple or is_whoop or is_fitbit or is_oura):
+            continue
+
+        entry_key = str(entry)
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+
+        cached = cache.get(entry_key)
+        if (
+            cached is not None
+            and cached[0] == st.st_size
+            and cached[1] == st.st_mtime_ns
+            and cached[2] in processed
+        ):
             continue
 
         # Wait for file to finish copying
@@ -237,11 +304,13 @@ def scan_once(watch_folder: Path, processed: set) -> set:
 
         # Skip already processed files
         try:
-            fhash = _file_hash(str(entry))
+            st_ready = entry.stat()
+            fhash = _file_hash(entry_key)
         except OSError:
             continue
 
         if fhash in processed:
+            cache[entry_key] = (st_ready.st_size, st_ready.st_mtime_ns, fhash)
             continue
 
         # Process it
@@ -249,17 +318,18 @@ def scan_once(watch_folder: Path, processed: set) -> set:
         print(f"\n[{timestamp}] New file detected: {entry.name}")
 
         try:
-            if is_apple:
-                _process_apple_health(entry)
-            elif is_whoop:
-                _process_whoop(entry)
-            elif is_fitbit:
+            if is_fitbit:
                 _process_fitbit(entry)
+            elif is_apple:
+                _process_apple_health(entry)
             elif is_oura:
                 _process_oura(entry)
+            elif is_whoop:
+                _process_whoop(entry)
 
             _mark_processed(fhash)
             processed.add(fhash)
+            cache[entry_key] = (st_ready.st_size, st_ready.st_mtime_ns, fhash)
 
         except Exception as e:
             print(f"  ⚠️  Error processing {entry.name}: {e}")
@@ -275,15 +345,16 @@ def watch(folder: Path = WATCH_FOLDER):
     Start watching a folder for new health exports.
     Runs until interrupted with Ctrl+C.
     """
-    os.makedirs(Path.home() / ".leo-health", exist_ok=True)
+    db_path = _db_path()
+    os.makedirs(db_path.parent, exist_ok=True)
 
     print(f"""
 ╔═══════════════════════════════════════╗
 ║         Leo Health — Watcher          ║
 ╚═══════════════════════════════════════╝
   Watching: {folder}
-  Database: ~/.leo-health/leo.db
-  
+  Database: {db_path}
+
   AirDrop your Apple Health export.zip
   or Whoop CSVs to this folder and Leo
   will automatically parse them.
