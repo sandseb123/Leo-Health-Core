@@ -33,7 +33,14 @@ import sys
 from pathlib import Path
 
 
-DB_PATH = os.path.join(Path.home(), ".leo-health", "leo.db")
+_DEFAULT_DB_PATH = os.path.join(Path.home(), ".leo-health", "leo.db")
+DB_PATH = os.environ.get("LEO_DB_PATH", _DEFAULT_DB_PATH)
+
+
+def _get_db_path() -> str:
+    if DB_PATH != _DEFAULT_DB_PATH:
+        return DB_PATH
+    return os.environ.get("LEO_DB_PATH", DB_PATH)
 
 
 def _check_file(path: str, label: str) -> str:
@@ -52,13 +59,14 @@ def cmd_status():
         print("✗ Could not import leo_health. Run from your Leo-Health-Pro directory.")
         sys.exit(1)
 
-    if not Path(DB_PATH).exists():
+    db_path = _get_db_path()
+    if not Path(db_path).exists():
         print(f"""
 ╔══════════════════════════════════════════╗
 ║          Leo Health — No Data Yet        ║
 ╚══════════════════════════════════════════╝
   Database not found at:
-    {DB_PATH}
+    {db_path}
 
   Run this script with your health export to get started.
   Example (Apple Health):
@@ -66,14 +74,14 @@ def cmd_status():
 """)
         return
 
-    stats = get_stats(DB_PATH)
+    stats = get_stats(db_path)
     total = sum(stats.values())
 
     print(f"""
 ╔══════════════════════════════════════════╗
 ║       Leo Health Pro — Database          ║
 ╚══════════════════════════════════════════╝
-  {DB_PATH}
+  {db_path}
 
   Table                  Rows
   ─────────────────────────────""")
@@ -91,7 +99,8 @@ def cmd_import(args):
         print("✗ Could not import leo_health. Run from your Leo-Health-Pro directory.")
         sys.exit(1)
 
-    kwargs = {"db_path": DB_PATH}
+    db_path = _get_db_path()
+    kwargs = {"db_path": db_path}
 
     if args.apple:
         kwargs["apple_health_zip"] = _check_file(args.apple, "Apple Health export")
@@ -114,7 +123,7 @@ def cmd_import(args):
 ╔══════════════════════════════════════════╗
 ║       Leo Health Pro — Importing         ║
 ╚══════════════════════════════════════════╝
-  Database: {DB_PATH}
+  Database: {db_path}
 """)
 
     results = ingest_all(**kwargs)

@@ -43,15 +43,23 @@ def _conn():
 
 def _startup_migrate():
     """
-    Idempotent migration: remove duplicate sleep rows created by multiple
-    Apple Health imports, then lock the table with a unique index so
-    INSERT OR IGNORE prevents future duplicates.
-
-    Runs once at dashboard start — fixes inflated stage totals without
-    requiring a full re-import.
+    Idempotent migration: ensure sleep has a unique index (deduplicating
+    any legacy rows first if the index does not yet exist).
     """
     try:
         c = _conn()
+        has_table = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sleep'"
+        ).fetchone()
+        if not has_table:
+            c.close()
+            return
+        has_idx = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sleep_unique'"
+        ).fetchone()
+        if has_idx:
+            c.close()
+            return
         before = c.execute("SELECT COUNT(*) FROM sleep").fetchone()[0]
         # Keep only the earliest row per unique sleep segment
         c.execute("""
@@ -63,6 +71,7 @@ def _startup_migrate():
                          COALESCE(stage,  ''),
                          COALESCE(start,  ''),
                          COALESCE(end,    ''),
+                         recorded_at,
                          COALESCE(device, '')
             )
         """)
@@ -78,6 +87,7 @@ def _startup_migrate():
                 COALESCE(stage,  ''),
                 COALESCE(start,  ''),
                 COALESCE(end,    ''),
+                recorded_at,
                 COALESCE(device, '')
             )
         """)
@@ -297,8 +307,15 @@ def _dur_hours(end_col, start_col):
 
 
 _STAGE_KEY = {
-    "asleepdeep": "deep", "asleeprem": "rem", "asleepcore": "core",
-    "asleepunspecified": "unspec", "awake": "awake",
+    "asleepdeep": "deep",
+    "deep": "deep",
+    "asleeprem": "rem",
+    "rem": "rem",
+    "asleepcore": "core",
+    "core": "core",
+    "asleepunspecified": "unspec",
+    "asleep": "unspec",
+    "awake": "awake",
 }
 
 
@@ -312,10 +329,11 @@ def _merge_sleep_segments(segments):
     *union* of time for each (date, device, stage) group, then returns
     one row per (date, device) matching the dict shape the caller expects.
     """
-    # Group raw segments by (date, device, stage)
+    # Group raw segments by (date, device, canonical stage)
     groups = defaultdict(list)
     for seg in segments:
-        key = (seg["date"], seg["device"], seg["stage"])
+        canon = _STAGE_KEY.get(seg["stage"], "unspec")
+        key = (seg["date"], seg["device"], canon)
         groups[key].append((seg["seg_start"], seg["seg_end"]))
 
     # Merge overlapping intervals and measure total hours
@@ -340,9 +358,9 @@ def _merge_sleep_segments(segments):
     # Aggregate per (date, device)
     dd = defaultdict(lambda: {"deep": 0, "rem": 0, "core": 0,
                                "unspec": 0, "awake": 0, "device": ""})
-    for (date, device, stage), ivs in groups.items():
+    for (date, device, canon), ivs in groups.items():
         dd[(date, device)]["device"] = device
-        dd[(date, device)][_STAGE_KEY.get(stage, "unspec")] += _merged_hours(ivs)
+        dd[(date, device)][canon] += _merged_hours(ivs)
 
     # Build result list matching the shape the caller expects
     raw = []
@@ -363,21 +381,21 @@ def _merge_sleep_segments(segments):
 def api_sleep(days=30):
     s = _since(days)
 
-    # ── 1. Whoop / Oura (have pre-computed stage hours) ──────────────────────
+    # ── 1. Whoop / Oura / Fitbit (have pre-computed stage hours) ──────────────
     rows = _q("""
         SELECT date(recorded_at) AS date,
-               ROUND(AVG(COALESCE(deep_sleep_hours,0)),2)      AS deep,
-               ROUND(AVG(COALESCE(rem_sleep_hours,0)),2)       AS rem,
-               ROUND(AVG(COALESCE(light_sleep_hours,0)),2)     AS light,
-               ROUND(AVG(COALESCE(awake_hours,0)),2)           AS awake,
-               ROUND(AVG(COALESCE(sleep_performance_pct,0)),0) AS efficiency
+               ROUND(COALESCE(deep_sleep_hours,0),2)      AS deep,
+               ROUND(COALESCE(rem_sleep_hours,0),2)       AS rem,
+               ROUND(COALESCE(light_sleep_hours,0),2)     AS light,
+               ROUND(COALESCE(awake_hours,0),2)           AS awake,
+               ROUND(COALESCE(sleep_performance_pct,0),0) AS efficiency
         FROM sleep
-        WHERE recorded_at>=? AND source IN ('whoop','oura') AND stage='asleep'
-        GROUP BY date(recorded_at) ORDER BY date
+        WHERE recorded_at>=? AND source IN ('whoop','oura','fitbit') AND stage='asleep'
+        ORDER BY date
     """, (s,))
     if rows:
         # Deduplicate to one row per calendar date — keep whichever session
-        # has the most total sleep (handles Whoop + Oura both reporting same night,
+        # has the most total sleep (handles multiple sources reporting the same night,
         # or a nap + nighttime session on the same day)
         by_date: dict = {}
         for r in rows:
@@ -393,21 +411,9 @@ def api_sleep(days=30):
         return sorted(by_date.values(), key=lambda x: x["date"])
 
     # ── 2. Apple Health detailed stages ──────────────────────────────────────
-    # Apple Health stores stage as lowercased enum suffix:
-    #   asleepdeep, asleeprem, asleepcore, asleepunspecified, awake, in_bed
-    #
-    # Sources of inflation to guard against:
-    #   A) Multiple devices (Apple Watch + AutoSleep) writing for the same night
-    #      → group by device, pick device with most deep+REM (best stage data)
-    #   B) Same device writes both granular stage segments AND a long
-    #      asleepunspecified umbrella for the whole night (Apple Watch behaviour)
-    #      → if device has any deep/rem/core, drop asleepunspecified entirely
-    #   C) Overlapping segments: Watch writes both short per-cycle segments
-    #      AND longer processed blocks covering the same time range. A naive
-    #      SUM() double-counts these. Fix: merge overlapping intervals in
-    #      Python per (date, device, stage) and measure the union.
-    #   D) Duplicate rows from re-importing the same export (handled by the
-    #      UNIQUE index, but interval merging also collapses exact dupes).
+    # Apple Health stores stage as lowercased enum suffix (post-iOS 16:
+    # asleepdeep, asleeprem, asleepcore, asleepunspecified; pre-iOS 16:
+    # deep, rem, core, asleep, awake, in_bed).
     segments = _q("""
         SELECT date(recorded_at) AS date,
                device,
@@ -416,7 +422,10 @@ def api_sleep(days=30):
                SUBSTR(end,   1, 19) AS seg_end
         FROM sleep
         WHERE recorded_at>=? AND source='apple_health'
-          AND stage IN ('asleepdeep','asleeprem','asleepcore','asleepunspecified','awake')
+          AND stage IN (
+              'asleepdeep','asleeprem','asleepcore','asleepunspecified',
+              'deep','rem','core','asleep','awake'
+          )
           AND end IS NOT NULL AND start IS NOT NULL
           AND length(end)>=19 AND length(start)>=19
         ORDER BY date, device, stage, start
@@ -544,14 +553,26 @@ def api_workout_hr(start, end):
     """, (start, end))
 
 
-def api_workout_route(start):
-    """GPS route points for a workout (empty list if not yet imported)."""
+def _workout_route_points(start):
+    if not start:
+        return []
     return _q("""
         SELECT latitude AS lat, longitude AS lon, altitude_m AS alt, timestamp AS time
         FROM workout_routes
-        WHERE datetime(workout_start) = datetime(?)
+        WHERE (
+            (length(workout_start) > 19 OR workout_start LIKE '%Z')
+            AND datetime(workout_start) = datetime(?)
+        ) OR (
+            length(workout_start) <= 19 AND workout_start NOT LIKE '%Z'
+            AND datetime(workout_start) = datetime(SUBSTR(?, 1, 19))
+        )
         ORDER BY timestamp LIMIT 5000
-    """, (start,))
+    """, (start, start))
+
+
+def api_workout_route(start):
+    """GPS route points for a workout (empty list if not yet imported)."""
+    return _workout_route_points(start)
 
 
 def api_workout_splits(start):
@@ -559,12 +580,7 @@ def api_workout_splits(start):
     import math
     from datetime import datetime as _dt
     KM_PER_MILE = 1.60934
-    points = _q("""
-        SELECT latitude AS lat, longitude AS lon, altitude_m AS alt, timestamp AS time
-        FROM workout_routes
-        WHERE datetime(workout_start) = datetime(?)
-        ORDER BY timestamp LIMIT 5000
-    """, (start,))
+    points = _workout_route_points(start)
     if not points or len(points) < 2:
         return []
 
@@ -698,20 +714,20 @@ def api_workouts(days=30):
                w.source,
                ROUND(w.active_calories, 0)       AS active_calories,
                ROUND(w.avg_cadence, 0)           AS avg_cadence,
-               (SELECT ROUND(AVG(h.value), 0)
+               COALESCE(ROUND(w.avg_hr, 0), (SELECT ROUND(AVG(h.value), 0)
                 FROM heart_rate h
                 WHERE h.metric = 'heart_rate'
                   AND h.recorded_at >= w.recorded_at
                   AND h.recorded_at <= COALESCE(w.end,
                         datetime(w.recorded_at, '+2 hours'))
-               ) AS avg_hr,
-               (SELECT ROUND(MAX(h.value), 0)
+               )) AS avg_hr,
+               COALESCE(ROUND(w.max_hr, 0), (SELECT ROUND(MAX(h.value), 0)
                 FROM heart_rate h
                 WHERE h.metric = 'heart_rate'
                   AND h.recorded_at >= w.recorded_at
                   AND h.recorded_at <= COALESCE(w.end,
                         datetime(w.recorded_at, '+2 hours'))
-               ) AS max_hr
+               )) AS max_hr
         FROM workouts w
         WHERE w.recorded_at >= ?
           AND w.rowid = (
@@ -2911,16 +2927,11 @@ def _run_app_window(url):
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def main():
-    if not os.path.exists(DB_PATH):
-        print()
-        print("  🦁  Leo Health Dashboard")
-        print()
-        print(f"  ✗  No database at {DB_PATH}")
-        print("     Import your health data first:")
-        print("     • Copy your Apple Health export ZIP to ~/Downloads")
-        print("     • Run:  leo-watch")
-        print()
-        return
+    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+        from .db.schema import create_schema
+        conn = create_schema(DB_PATH)
+        conn.close()
+        print(f"  Initialized database at {DB_PATH}")
 
     _startup_migrate()   # deduplicate sleep rows from multiple imports
 
@@ -2928,11 +2939,12 @@ def main():
 
     # Try to bind; gracefully handle port-in-use
     try:
-        test = socketserver.TCPServer((HOST, PORT), _Handler)
+        test = _ThreadedServer((HOST, PORT), _Handler)
         test.server_close()
     except OSError:
         print(f"  Port {PORT} is already in use — Leo Dashboard may already be running.")
-        webbrowser.open(url)
+        if HOST in ("127.0.0.1", "localhost"):
+            webbrowser.open(url)
         return
 
     if IS_APP:
@@ -2949,7 +2961,8 @@ def main():
         print(f"      {url}")
         print(f"      DB: {DB_PATH}")
         print("      Press Ctrl+C to stop\n")
-        threading.Timer(0.3, lambda: webbrowser.open(url)).start()
+        if HOST in ("127.0.0.1", "localhost"):
+            threading.Timer(0.3, lambda: webbrowser.open(url)).start()
         try:
             start_server()
         except KeyboardInterrupt:
