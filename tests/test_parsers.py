@@ -217,6 +217,20 @@ class TestOuraParser:
         from leo_health.parsers.oura import _parse_readiness_row
         assert _parse_readiness_row({"readiness_score": "82"}) is None
 
+    def test_parse_readiness_row_zero_temperature_deviation(self):
+        from leo_health.parsers.oura import _parse_readiness_row
+        row = {
+            "date": "2024-01-15",
+            "readiness_score": "85",
+            "resting_heart_rate": "50",
+            "hrv_balance": "0.0",
+            "temperature_deviation": "0.0",
+        }
+        result = _parse_readiness_row(row)
+        assert result is not None
+        assert result["temperature_deviation"] == 0.0
+        assert result["hrv_balance"] == 0.0
+
     def test_parse_sleep_row_returns_triple(self):
         from leo_health.parsers.oura import _parse_sleep_row
         row = {
@@ -451,7 +465,114 @@ class TestAppleHealthParser:
         zip_path = self._make_export_zip(tmp_path, xml)
         result = parse(zip_path)
         assert len(result["workouts"]) == 1
-        assert result["workouts"][0]["activity"] == "running"
+        w = result["workouts"][0]
+        assert w["activity"] == "running"
+        assert w["duration_minutes"] == 35.5
+        assert w["distance_km"] == 5.2
+        assert w["calories"] == 350.0
+
+    def test_parse_workout_unit_conversions(self, tmp_path):
+        from leo_health.parsers.apple_health import parse
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+  <Workout workoutActivityType="HKWorkoutActivityTypeRunning"
+           duration="1800" durationUnit="s"
+           totalDistance="3.0" totalDistanceUnit="mi"
+           totalEnergyBurned="1255.2" totalEnergyBurnedUnit="kJ"
+           startDate="2024-01-15 07:00:00 -0500"
+           endDate="2024-01-15 07:30:00 -0500"
+           sourceName="Apple Watch"/>
+  <Workout workoutActivityType="HKWorkoutActivityTypeSwimming"
+           duration="0.5" durationUnit="hr"
+           totalDistance="1500" totalDistanceUnit="m"
+           totalEnergyBurned="400" totalEnergyBurnedUnit="Cal"
+           startDate="2024-01-16 07:00:00 -0500"
+           endDate="2024-01-16 07:30:00 -0500"
+           sourceName="Apple Watch"/>
+  <Workout workoutActivityType="HKWorkoutActivityTypeSwimming"
+           duration="20" durationUnit="min"
+           totalDistance="1000" totalDistanceUnit="yd"
+           totalEnergyBurned="50000" totalEnergyBurnedUnit="cal"
+           startDate="2024-01-17 07:00:00 -0500"
+           endDate="2024-01-17 07:20:00 -0500"
+           sourceName="Apple Watch"/>
+</HealthData>"""
+        zip_path = self._make_export_zip(tmp_path, xml)
+        workouts = parse(zip_path)["workouts"]
+        assert len(workouts) == 3
+
+        assert workouts[0]["duration_minutes"] == 30.0
+        assert workouts[0]["distance_km"] == pytest.approx(4.828, abs=0.001)
+        assert workouts[0]["calories"] == 300.0
+
+        assert workouts[1]["duration_minutes"] == 30.0
+        assert workouts[1]["distance_km"] == 1.5
+        assert workouts[1]["calories"] == 400.0
+
+        assert workouts[2]["duration_minutes"] == 20.0
+        assert workouts[2]["distance_km"] == pytest.approx(0.914, abs=0.001)
+        assert workouts[2]["calories"] == 50.0
+
+    def test_parse_workout_statistics_and_nested_activity(self, tmp_path):
+        from leo_health.parsers.apple_health import parse
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+  <Workout workoutActivityType="HKWorkoutActivityTypeRunning"
+           duration="30" durationUnit="min"
+           startDate="2024-01-15 07:00:00 -0500"
+           endDate="2024-01-15 07:30:00 -0500"
+           sourceName="Apple Watch">
+    <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="310.5" unit="kcal"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierBasalEnergyBurned" sum="40.0" unit="kcal"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" sum="5.5" unit="km"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" average="155.4" maximum="180"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierStepCount" sum="5250" unit="count"/>
+    <WorkoutActivity workoutActivityType="HKWorkoutActivityTypeWalking">
+      <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="20" unit="kcal"/>
+      <WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" average="105" maximum="115"/>
+    </WorkoutActivity>
+  </Workout>
+</HealthData>"""
+        zip_path = self._make_export_zip(tmp_path, xml)
+        workouts = parse(zip_path)["workouts"]
+        assert len(workouts) == 1
+        w = workouts[0]
+        assert w["distance_km"] == 5.5
+        assert w["active_calories"] == 310.5
+        assert w["calories"] == 350.5
+        assert w["avg_hr"] == 155.4
+        assert w["max_hr"] == 180.0
+        assert w["avg_cadence"] == 175.0
+
+    def test_parse_vo2_max_record(self, tmp_path):
+        from leo_health.parsers.apple_health import parse
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+  <Record type="HKQuantityTypeIdentifierVO2Max"
+          unit="mL/min·kg"
+          value="48.6"
+          startDate="2024-01-15 08:00:00 -0500"
+          endDate="2024-01-15 08:00:00 -0500"
+          sourceName="Apple Watch"/>
+</HealthData>"""
+        zip_path = self._make_export_zip(tmp_path, xml)
+        result = parse(zip_path)
+        assert len(result["heart_rate"]) == 1
+        assert result["heart_rate"][0]["metric"] == "vo2_max"
+        assert result["heart_rate"][0]["value"] == 48.6
+
+    def test_parse_gpx_empty_elements(self):
+        from leo_health.parsers.apple_health import _parse_gpx
+        gpx = b"""<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><trkseg>
+    <trkpt lat="40.7" lon="-74.0"><ele/><time/></trkpt>
+  </trkseg></trk>
+</gpx>"""
+        pts = _parse_gpx(gpx, "2024-01-15T07:00:00")
+        assert len(pts) == 1
+        assert pts[0]["altitude_m"] is None
+        assert pts[0]["timestamp"] == "2024-01-15T07:00:00"
 
     def test_parse_empty_export(self, tmp_path):
         from leo_health.parsers.apple_health import parse
