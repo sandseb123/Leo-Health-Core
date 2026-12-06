@@ -6,12 +6,19 @@ Usage:
     python3 -m leo_health.status
 """
 
-import sqlite3
 import os
+import sqlite3
 from pathlib import Path
-from datetime import datetime
 
-DB_PATH = os.path.join(Path.home(), ".leo-health", "leo.db")
+_DEFAULT_DB_PATH = os.path.join(Path.home(), ".leo-health", "leo.db")
+DB_PATH = os.environ.get("LEO_DB_PATH", _DEFAULT_DB_PATH)
+
+
+def _get_db_path() -> str:
+    if DB_PATH != _DEFAULT_DB_PATH:
+        return DB_PATH
+    return os.environ.get("LEO_DB_PATH", DB_PATH)
+
 
 # ── Terminal colors ───────────────────────────────────────────────────────────
 R = "\033[0m"       # reset
@@ -26,7 +33,7 @@ RED = "\033[91m"
 WHITE = "\033[97m"
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(_get_db_path())
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -39,8 +46,9 @@ def _format_num(n):
     return f"{n:,}"
 
 def main():
-    if not os.path.exists(DB_PATH):
-        print(f"{RED}No database found at {DB_PATH}{R}")
+    db_path = _get_db_path()
+    if not os.path.exists(db_path):
+        print(f"{RED}No database found at {db_path}{R}")
         print(f"Run the watcher first: {CYAN}python3 -m leo_health.watcher{R}")
         return
 
@@ -54,8 +62,8 @@ def main():
     print()
 
     # ── Database info ─────────────────────────────────────────────────────────
-    db_size = os.path.getsize(DB_PATH) / (1024 * 1024)
-    print(f"{DIM}  Database: {DB_PATH}{R}")
+    db_size = os.path.getsize(db_path) / (1024 * 1024)
+    print(f"{DIM}  Database: {db_path}{R}")
     print(f"{DIM}  Size:     {db_size:.1f} MB{R}")
     print()
 
@@ -232,9 +240,9 @@ def main():
 
     print()
     print(f"{BOLD}{CYAN}  ╔══════════════════════════════════════════╗{R}")
-    print(f"{BOLD}{CYAN}  ║  Database: ~/.leo-health/leo.db          ║{R}")
     print(f"{BOLD}{CYAN}  ║  Zero network requests. 100% local.      ║{R}")
     print(f"{BOLD}{CYAN}  ╚══════════════════════════════════════════╝{R}")
+    print(f"{DIM}  {db_path}{R}")
     print()
 
     conn.close()
