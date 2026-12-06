@@ -6,28 +6,31 @@ ZERO network imports. Stdlib only.
 
 import sqlite3
 from typing import Optional
-from .schema import create_schema, DEFAULT_DB_PATH
 
+from .schema import DEFAULT_DB_PATH, create_schema
 
 # ── Insert helpers ────────────────────────────────────────────────────────────
 
 # Allowlist of valid tables and their permitted columns
-_ALLOWED_COLUMNS: dict[str, set] = {
-    "heart_rate":     {"source","metric","value","unit","recorded_at","device"},
-    "hrv":            {"source","metric","value","unit","recorded_at","device"},
-    "sleep":          {"source","stage","start","end","recorded_at","device",
-                       "sleep_performance_pct","time_in_bed_hours","light_sleep_hours",
-                       "rem_sleep_hours","deep_sleep_hours","awake_hours","disturbances"},
-    "workouts":       {"source","activity","duration_minutes","distance_km",
-                       "calories","recorded_at","end","device",
-                       "active_calories","avg_cadence","avg_hr","max_hr"},
-    "whoop_recovery": {"source","recorded_at","recovery_score","hrv_ms",
-                       "resting_heart_rate","spo2","skin_temp"},
-    "whoop_strain":   {"source","recorded_at","day_strain","calories",
-                       "avg_hr","max_hr"},
-    "blood_oxygen":   {"source","value","unit","recorded_at","device"},
-    "routes":         {"workout_start","timestamp","latitude","longitude","altitude_m"},
+_ALLOWED_COLUMNS: dict[str, set[str]] = {
+    "heart_rate":     {"source", "metric", "value", "unit", "recorded_at", "device"},
+    "hrv":            {"source", "metric", "value", "unit", "recorded_at", "device"},
+    "sleep":          {"source", "stage", "start", "end", "recorded_at", "device",
+                       "sleep_performance_pct", "time_in_bed_hours", "light_sleep_hours",
+                       "rem_sleep_hours", "deep_sleep_hours", "awake_hours", "disturbances"},
+    "workouts":       {"source", "activity", "duration_minutes", "distance_km",
+                       "calories", "recorded_at", "end", "device",
+                       "active_calories", "avg_cadence", "avg_hr", "max_hr"},
+    "whoop_recovery": {"source", "recorded_at", "recovery_score", "hrv_ms",
+                       "resting_heart_rate", "spo2_pct", "skin_temp_celsius"},
+    "whoop_strain":   {"source", "recorded_at", "day_strain", "calories",
+                       "max_heart_rate", "avg_heart_rate"},
+    "oura_readiness": {"source", "recorded_at", "readiness_score", "hrv_balance",
+                       "resting_heart_rate", "temperature_deviation", "recovery_index",
+                       "activity_balance", "sleep_balance"},
+    "workout_routes": {"workout_start", "timestamp", "latitude", "longitude", "altitude_m"},
 }
+
 
 def _insert_many(conn: sqlite3.Connection, table: str, rows: list[dict]) -> int:
     """
@@ -41,8 +44,14 @@ def _insert_many(conn: sqlite3.Connection, table: str, rows: list[dict]) -> int:
     if allowed is None:
         raise ValueError(f"Unknown table: {table!r}")
 
-    # Only use keys that are in the allowlist
-    keys = [k for k in rows[0].keys() if k in allowed]
+    # Collect allowed keys present across rows while preserving order
+    seen: set[str] = set()
+    keys: list[str] = []
+    for row in rows:
+        for k in row.keys():
+            if k in allowed and k not in seen:
+                seen.add(k)
+                keys.append(k)
     if not keys:
         return 0
 
@@ -51,8 +60,9 @@ def _insert_many(conn: sqlite3.Connection, table: str, rows: list[dict]) -> int:
     sql = f"INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})"
 
     values = [tuple(row.get(k) for k in keys) for row in rows]
+    before = conn.total_changes
     conn.executemany(sql, values)
-    return len(rows)
+    return conn.total_changes - before
 
 
 # ── Apple Health ingest ───────────────────────────────────────────────────────
@@ -205,7 +215,10 @@ def ingest_all(
         ... )
         >>> print(results)
     """
-    from ..parsers import apple_health, whoop as whoop_parser, fitbit as fitbit_parser, oura as oura_parser
+    from ..parsers import apple_health
+    from ..parsers import fitbit as fitbit_parser
+    from ..parsers import oura as oura_parser
+    from ..parsers import whoop as whoop_parser
 
     results = {}
 

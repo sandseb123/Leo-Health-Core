@@ -4,10 +4,9 @@ Creates and manages the Leo Health database.
 ZERO network imports. Stdlib only.
 """
 
-import sqlite3
 import os
+import sqlite3
 from pathlib import Path
-
 
 # ── Default DB location ───────────────────────────────────────────────────────
 
@@ -143,6 +142,49 @@ CREATE INDEX IF NOT EXISTS idx_hrv_source ON hrv(source);
 CREATE INDEX IF NOT EXISTS idx_workout_routes_start ON workout_routes(workout_start);
 """
 
+_DEDUP_INDEXES = [
+    (
+        "idx_heart_rate_unique",
+        "heart_rate",
+        "source, metric, recorded_at, COALESCE(device, '')",
+    ),
+    (
+        "idx_hrv_unique",
+        "hrv",
+        "source, metric, recorded_at, COALESCE(device, '')",
+    ),
+    (
+        "idx_sleep_unique",
+        "sleep",
+        "source, COALESCE(stage, ''), COALESCE(start, ''), COALESCE(end, ''), recorded_at, COALESCE(device, '')",
+    ),
+    (
+        "idx_workouts_unique",
+        "workouts",
+        "source, activity, recorded_at, COALESCE(device, '')",
+    ),
+    (
+        "idx_whoop_recovery_unique",
+        "whoop_recovery",
+        "source, recorded_at",
+    ),
+    (
+        "idx_whoop_strain_unique",
+        "whoop_strain",
+        "source, recorded_at",
+    ),
+    (
+        "idx_oura_readiness_unique",
+        "oura_readiness",
+        "source, recorded_at",
+    ),
+    (
+        "idx_workout_routes_unique",
+        "workout_routes",
+        "workout_start, timestamp, latitude, longitude",
+    ),
+]
+
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
@@ -157,8 +199,12 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
         sqlite3.Connection with row_factory set for dict-like access
     """
     db_dir = os.path.dirname(db_path)
-    os.makedirs(db_dir, exist_ok=True)
-    os.chmod(db_dir, 0o700)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+        try:
+            os.chmod(db_dir, 0o700)
+        except OSError:
+            pass
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")   # Better concurrent read performance
@@ -166,38 +212,35 @@ def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-def _migrate_sleep_dedup(conn: sqlite3.Connection) -> None:
+def _migrate_dedup(conn: sqlite3.Connection) -> None:
     """
-    One-time idempotent migration:
-      1. Delete duplicate sleep rows, keeping the earliest id per unique segment.
-      2. Create a unique index so INSERT OR IGNORE prevents future duplicates.
+    Idempotent dedup migration across all tables.
+    Skips tables whose unique index is already up to date.
+    """
+    for index_name, table, key_expr in _DEDUP_INDEXES:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+            (index_name,),
+        ).fetchone()
+        if row is not None:
+            # Upgrade legacy idx_sleep_unique that omitted recorded_at (broke Whoop multi-night sleep)
+            if index_name == "idx_sleep_unique" and "recorded_at" not in (row["sql"] or ""):
+                conn.execute("DROP INDEX idx_sleep_unique")
+            else:
+                continue
 
-    Root cause: without a UNIQUE constraint, every re-import of an Apple Health
-    export creates additional copies of every sleep stage record, inflating totals
-    (e.g. 3 imports × 3h core = 9h displayed light sleep).
-    """
-    conn.execute("""
-        DELETE FROM sleep
-        WHERE id NOT IN (
-            SELECT MIN(id)
-            FROM sleep
-            GROUP BY source,
-                     COALESCE(stage,   ''),
-                     COALESCE(start,   ''),
-                     COALESCE(end,     ''),
-                     COALESCE(device,  '')
-        )
-    """)
-    conn.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_sleep_unique
-        ON sleep (
-            source,
-            COALESCE(stage,  ''),
-            COALESCE(start,  ''),
-            COALESCE(end,    ''),
-            COALESCE(device, '')
-        )
-    """)
+        conn.execute(f"""
+            DELETE FROM {table}
+            WHERE id NOT IN (
+                SELECT MIN(id)
+                FROM {table}
+                GROUP BY {key_expr}
+            )
+        """)
+        conn.execute(f"""
+            CREATE UNIQUE INDEX IF NOT EXISTS {index_name}
+            ON {table} ({key_expr})
+        """)
 
 
 def create_schema(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
@@ -213,7 +256,7 @@ def create_schema(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     """
     conn = get_connection(db_path)
     conn.executescript(SCHEMA)
-    _migrate_sleep_dedup(conn)
+    _migrate_dedup(conn)
     conn.commit()
     return conn
 
@@ -223,7 +266,16 @@ def get_stats(db_path: str = DEFAULT_DB_PATH) -> dict:
     Return row counts for all tables — used by the CLI status command.
     """
     conn = get_connection(db_path)
-    tables = ["heart_rate", "hrv", "sleep", "workouts", "whoop_recovery", "whoop_strain", "oura_readiness"]
+    tables = [
+        "heart_rate",
+        "hrv",
+        "sleep",
+        "workouts",
+        "whoop_recovery",
+        "whoop_strain",
+        "oura_readiness",
+        "workout_routes",
+    ]
     stats = {}
     for table in tables:
         try:
